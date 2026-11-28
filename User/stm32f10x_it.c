@@ -23,6 +23,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "stm32f10x_it.h"
+#include "DHT11.h"
 
 /** @addtogroup STM32F10x_StdPeriph_Template
   * @{
@@ -145,6 +146,16 @@ void SysTick_Handler(void)
 /*void PPP_IRQHandler(void)
 {
 }*/
+
+void TIM2_IRQHandler(void)
+{
+  DHT11_TIM2_IRQHandler();
+}
+
+void EXTI0_IRQHandler(void)
+{
+  DHT11_EXTI0_IRQHandler();
+}
 
 /**
   * @}

@@ -18,28 +18,28 @@
 #include "ring_buffer.h"
 #include "MAX30102.h"
 #include "blood_algorithm.h"
+#include "arq_protocol.h"
 
-/* Wi-Fi 与服务器配置 工位笔记本热点*/
- #define WIFI_SSID       "FALL"               // Wi-Fi 热点名称
- #define WIFI_PWD        "12345678"           // Wi-Fi 密码
- #define SERVER_IP       "192.168.137.1"      // 电脑端/服务器 IP
- #define SERVER_PORT     "8088"               // TCP 监听端口
-
-// //寝室主机热点
-// #define WIFI_SSID       "SPRING"               // Wi-Fi 热点名称
-// #define WIFI_PWD        "12345678"           // Wi-Fi 密码
-// #define SERVER_IP       "192.168.137.1"      // 电脑端/服务器 IP
-// #define SERVER_PORT     "8088"               // TCP 监听端口
+/* Wi-Fi 与服务器配置（烧录前请替换为实际热点与上位机地址） */
+#define WIFI_SSID       "YOUR_WIFI_SSID"     // Wi-Fi 热点名称
+#define WIFI_PWD        "YOUR_WIFI_PASSWORD" // Wi-Fi 密码
+#define SERVER_IP       "192.168.137.1"      // 电脑端/服务器 IP
+#define SERVER_PORT     "8088"               // TCP 监听端口
 
 /* 气体安全报警阈值 */
 #define GAS_ALARM_THRESHOLD  2000
 
-/* ARQ 协议参数定义 */
-#define FRAME_HEAD_1    0xAA
-#define FRAME_HEAD_2    0x55
-#define ACK_CODE        0x06
-#define ARQ_TIMEOUT_MS  400                  // 等待 ACK 超时时间 (400ms，为 Wi-Fi 空口往返留足裕量)
-#define ARQ_MAX_RETRY   3                    // 最大重试次数
+/* 采集与通信诊断快照（便于 Keil Watch / 串口 / 板上验证检查） */
+typedef struct {
+    volatile uint32_t ppg_wake_count;       /* vTaskPPGAcquire 10ms 周期唤醒次数 */
+    volatile uint32_t ppg_valid_samples;    /* 实际从非空硬件 FIFO 获取的有效样本总数 */
+    volatile uint32_t ppg_fifo_overflows;   /* MAX30102 硬件 FIFO 溢出计数 */
+    volatile uint32_t ppg_ring_drops;       /* 软件 Ring Buffer 溢出丢弃计数 */
+    volatile uint32_t arq_tx_ok_count;      /* ARQ 成功确认帧数 */
+    volatile uint32_t arq_tx_fail_count;    /* ARQ 4 次发送（首传+3次重发）均失败计数 */
+} SystemDiag_t;
+
+static SystemDiag_t g_sys_diag;
 
 /* 共享传感器数据结构体 */
 typedef struct {
@@ -186,22 +186,34 @@ static uint8_t ESP8266_Connect(void)
 
 /* ====================================================================
  * Task 1: vTaskPPGAcquire (高优 Priority 4)
- * 周期 10ms (100Hz)，读取 MAX30102 FIFO 并压入 Ring Buffer
+ * 周期 10ms (100Hz 唤醒)，检查 MAX30102 硬件 FIFO 指针并排空真实新样本
  * ==================================================================== */
 void vTaskPPGAcquire(void *pvParameters)
 {
     TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xFrequency = pdMS_TO_TICKS(10); // 10ms 周期
-    uint32_t red = 0, ir = 0;
+    uint32_t red_batch[8];
+    uint32_t ir_batch[8];
+    uint8_t samples_read = 0;
+    uint8_t i;
+    MAX30102_Stats_t max_stats;
 
     for (;;) {
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
+        g_sys_diag.ppg_wake_count++;
 
-        // 从 MAX30102 硬件 FIFO 读取采样点
-        if (MAX30102_ReadFIFO(&red, &ir) == 0) {
-            // 压入环形缓冲区池
-            PPG_Buf_Put(red, ir);
+        // 按 FIFO 读写指针与溢出计数仅读取真实新样本（支持偶发延迟时的积压排空）
+        if (MAX30102_ReadFIFOBurst(red_batch, ir_batch, 8U, &samples_read) == 0) {
+            for (i = 0; i < samples_read; i++) {
+                PPG_Buf_Put(red_batch[i], ir_batch[i]);
+            }
         }
+
+        // 更新诊断计数：区分 10ms 唤醒次数与有效样本数、硬件溢出及软件缓冲丢弃
+        MAX30102_GetStats(&max_stats);
+        g_sys_diag.ppg_valid_samples  = max_stats.valid_samples;
+        g_sys_diag.ppg_fifo_overflows = max_stats.fifo_overflows;
+        g_sys_diag.ppg_ring_drops     = PPG_Buf_GetDropCount();
     }
 }
 
@@ -301,16 +313,65 @@ void vTaskSensorProcess(void *pvParameters)
 }
 
 /* ====================================================================
+ * ARQ 底层传输层适配（绑定 USART2 与 FreeRTOS Tick）
+ * ==================================================================== */
+static void arq_hw_flush_rx(void *ctx)
+{
+    (void)ctx;
+    USART2_FlushRx();
+}
+
+static void arq_hw_send_buf(void *ctx, const uint8_t *buf, uint16_t len)
+{
+    (void)ctx;
+    USART2_SendBuf(buf, len);
+}
+
+static int arq_hw_try_read_byte(void *ctx, uint8_t *out_byte)
+{
+    (void)ctx;
+    return USART2_TryReadByte(out_byte);
+}
+
+static uint32_t arq_hw_get_tick_ms(void *ctx)
+{
+    (void)ctx;
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static void arq_hw_yield_ms(void *ctx, uint32_t ms)
+{
+    (void)ctx;
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+static void arq_hw_on_attempt(void *ctx, uint8_t attempt_idx)
+{
+    (void)ctx;
+    if (attempt_idx > 0U) {
+        g_sys_data.net_status = 2; // 重传中（第 1~3 次重发）
+    }
+}
+
+/* ====================================================================
  * Task 3: vTaskWiFiComm (低优/阻塞 Priority 2)
- * Wi-Fi 联网 + 停等 ARQ 协议 (带超时重传与 ACK 确认机制)
+ * Wi-Fi 联网 + 停等 ARQ 协议 (首次发送 + 最多 3 次重发，共最多 4 次发送)
  * ==================================================================== */
 void vTaskWiFiComm(void *pvParameters)
 {
     uint8_t seq = 0;
-    uint8_t tx_frame[16];
-    uint8_t rx_ack[8];
-    uint8_t retry_count;
-    uint8_t ack_received;
+    uint8_t payload[ARQ_DATA_PAYLOAD_LEN];
+    uint8_t tx_frame[ARQ_DATA_FRAME_LEN];
+    uint8_t attempts_used = 0;
+    ARQ_Transport_t arq_transport;
+
+    arq_transport.flush_rx      = arq_hw_flush_rx;
+    arq_transport.send_buf      = arq_hw_send_buf;
+    arq_transport.try_read_byte = arq_hw_try_read_byte;
+    arq_transport.get_tick_ms   = arq_hw_get_tick_ms;
+    arq_transport.yield_ms      = arq_hw_yield_ms;
+    arq_transport.on_attempt    = arq_hw_on_attempt;
+    arq_transport.ctx           = NULL;
 
     // 先等待 ESP8266 硬件 Boot 与外设稳定 (2 秒)
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -340,65 +401,33 @@ void vTaskWiFiComm(void *pvParameters)
             continue;
         }
 
-        // 2. 组装停等 ARQ 数据帧
+        // 2. 组装停等 ARQ 数据帧 (13 字节)
         // [0xAA, 0x55] [Seq] [Len=8] [Temp, Humi, Gas_H, Gas_L, Alarm, Finger, HR, SpO2] [CheckSum]
         seq++;
-        tx_frame[0] = FRAME_HEAD_1;
-        tx_frame[1] = FRAME_HEAD_2;
-        tx_frame[2] = seq;
-        tx_frame[3] = 8; // 8 字节 Payload
-        tx_frame[4] = snap.temp;
-        tx_frame[5] = snap.humi;
-        tx_frame[6] = (uint8_t)(snap.gas_raw >> 8);
-        tx_frame[7] = (uint8_t)(snap.gas_raw & 0xFF);
-        tx_frame[8] = snap.alarm_status;
-        tx_frame[9] = snap.finger_detected;
-        tx_frame[10] = (uint8_t)snap.heart_rate;
-        tx_frame[11] = snap.spo2;
+        payload[0] = snap.temp;
+        payload[1] = snap.humi;
+        payload[2] = (uint8_t)(snap.gas_raw >> 8);
+        payload[3] = (uint8_t)(snap.gas_raw & 0xFF);
+        payload[4] = snap.alarm_status;
+        payload[5] = snap.finger_detected;
+        payload[6] = (uint8_t)snap.heart_rate;
+        payload[7] = snap.spo2;
+        ARQ_BuildDataFrame(seq, payload, tx_frame);
 
-        // 计算 CheckSum (从 Seq 到 Payload 结束)
-        uint8_t checksum = 0;
-        uint8_t i;
-        for (i = 2; i < 12; i++) {
-            checksum += tx_frame[i];
-        }
-        tx_frame[12] = checksum;
-
-        // 3. 停等 ARQ 发送状态机
-        retry_count = 0;
-        ack_received = 0;
-
-        while (retry_count < ARQ_MAX_RETRY && !ack_received) {
-            if (retry_count > 0) {
-                g_sys_data.net_status = 2; // 重传中
-            }
-
-            // 发送数据帧 (共 13 字节)
-            USART2_FlushRx();
-            USART2_SendBuf(tx_frame, 13);
-
-            // 等待 ACK 响应 (超时 200ms)
-            // 期望响应: [0xAA, 0x55, Seq, 0x01, ACK_CODE(0x06), CheckSum] 共 6 字节
-            int rx_len = USART2_ReceiveBuf(rx_ack, sizeof(rx_ack), ARQ_TIMEOUT_MS);
-            if (rx_len >= 6) {
-                if (rx_ack[0] == FRAME_HEAD_1 && rx_ack[1] == FRAME_HEAD_2) {
-                    if (rx_ack[2] == seq && rx_ack[4] == ACK_CODE) {
-                        // 收到匹配的 Seq ACK
-                        ack_received = 1;
-                        g_sys_data.net_status = 1; // 传输正常
-                        break;
-                    }
-                }
-            }
-
-            retry_count++;
-        }
-
-        // 若超过 3 次重发仍未收到应答，触发通信异常
-        if (!ack_received) {
+        // 3. 停等 ARQ 发送：首次发送 + 最多 3 次重发（共最多 4 次发送），400ms 明确总期限
+        if (ARQ_SendWithRetry(&arq_transport,
+                              tx_frame,
+                              ARQ_DATA_FRAME_LEN,
+                              seq,
+                              ARQ_TIMEOUT_MS,
+                              ARQ_MAX_RETRIES,
+                              &attempts_used) == ARQ_STATUS_OK) {
+            g_sys_data.net_status = 1; // 传输正常
+            g_sys_diag.arq_tx_ok_count++;
+        } else {
+            // 首次发送 + 3 次重发（共 4 次）均未收到有效 ACK，触发通信异常
             g_sys_data.net_status = 3; // COMM_ERROR
-            // 若多次重试均无回包，可能是 TCP 断开，重置网络状态触发下次重连
-            // g_sys_data.net_status = 0;
+            g_sys_diag.arq_tx_fail_count++;
         }
     }
 }

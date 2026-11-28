@@ -33,11 +33,22 @@
 #define REG_MULTI_LED_CTRL2     0x12
 #define REG_PART_ID             0xFF // 应为 0x15
 
+/* MAX30102 有效采样率与 FIFO 诊断统计 */
+typedef struct {
+    uint32_t valid_samples;     /* 实际从非空硬件 FIFO 读出的有效样本数 */
+    uint32_t fifo_overflows;    /* 硬件 OVF_COUNTER 累计溢出丢样本数 */
+    uint32_t empty_polls;       /* 轮询时 FIFO 为空的次数（未误当新样本） */
+    uint32_t i2c_errors;        /* I2C NACK/读写错误次数 */
+    uint8_t  last_fifo_avail;   /* 最近一次轮询观察到的硬件 FIFO 积压深度 */
+} MAX30102_Stats_t;
+
 /* 函数声明 */
 uint8_t MAX30102_Init(void);
 uint8_t MAX30102_ReadPartID(void);
 void    MAX30102_Reset(void);
 uint8_t MAX30102_ReadFIFO(uint32_t *red, uint32_t *ir);
 uint8_t MAX30102_ReadFIFOBurst(uint32_t *red_buf, uint32_t *ir_buf, uint8_t max_samples, uint8_t *samples_read);
+void    MAX30102_GetStats(MAX30102_Stats_t *stats);
+void    MAX30102_ResetStats(void);
 
 #endif /* __MAX30102_H */

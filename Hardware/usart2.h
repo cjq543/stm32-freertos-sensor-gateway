@@ -9,7 +9,10 @@ void USART2_SendByte(uint8_t Byte);
 void USART2_SendString(char *String);
 void USART2_SendBuf(const uint8_t *buf, uint16_t len);
 
-/* 带超时的接收：最多等 timeout_ms，收满或超时返回；返回实际字节数 */
+/* 非阻塞尝试读取 1 字节：有数据返回 1 并写入 *out_byte，否则返回 0 */
+int  USART2_TryReadByte(uint8_t *out_byte);
+
+/* 带总期限超时的接收：在 timeout_ms 总期限内收满或超时返回，不会被逐字节到达无限延长 */
 int  USART2_ReceiveString(char *buf, int max_len, uint32_t timeout_ms);
 int  USART2_ReceiveBuf(uint8_t *buf, int max_len, uint32_t timeout_ms);
 void USART2_FlushRx(void);

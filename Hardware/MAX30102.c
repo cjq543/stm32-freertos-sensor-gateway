@@ -7,6 +7,8 @@
 #define MAX_SDA_LOW()   GPIO_ResetBits(MAX30102_I2C_PORT, MAX30102_SDA_PIN)
 #define MAX_SDA_READ()  GPIO_ReadInputDataBit(MAX30102_I2C_PORT, MAX30102_SDA_PIN)
 
+static MAX30102_Stats_t s_max_stats;
+
 static void I2C_Delay(void)
 {
     volatile uint8_t i = 12; // 72MHz 下产生约 1~2us 延时
@@ -178,11 +180,28 @@ uint8_t MAX30102_ReadPartID(void)
     return id;
 }
 
+void MAX30102_ResetStats(void)
+{
+    s_max_stats.valid_samples   = 0;
+    s_max_stats.fifo_overflows  = 0;
+    s_max_stats.empty_polls     = 0;
+    s_max_stats.i2c_errors      = 0;
+    s_max_stats.last_fifo_avail = 0;
+}
+
+void MAX30102_GetStats(MAX30102_Stats_t *stats)
+{
+    if (stats != 0) {
+        *stats = s_max_stats;
+    }
+}
+
 /* MAX30102 初始化 */
 uint8_t MAX30102_Init(void)
 {
     uint8_t id = 0;
     MAX_I2C_Init();
+    MAX30102_ResetStats();
 
     // 检查器件是否存在
     id = MAX30102_ReadPartID();
@@ -196,14 +215,15 @@ uint8_t MAX30102_Init(void)
     MAX30102_WriteReg(REG_INTR_ENABLE_1, 0xC0);
     MAX30102_WriteReg(REG_INTR_ENABLE_2, 0x00);
 
-    // 2. FIFO 配置：SMP_AVE[2:0]=001 (2采样平均), FIFO_ROLLOVER_EN=1, FIFO_A_FULL=15
-    MAX30102_WriteReg(REG_FIFO_CONFIG, 0x3F);
+    // 2. FIFO 配置：SMP_AVE[2:0]=000 (关闭硬件平均，1:1 输出), FIFO_ROLLOVER_EN=1, FIFO_A_FULL=15
+    //    0x1F = 0001 1111，与 SPO2_SR=100Hz 配合确保有效 FIFO 输出速率为 100 组/秒
+    MAX30102_WriteReg(REG_FIFO_CONFIG, 0x1F);
 
     // 3. 模式配置：SpO2 模式 (Red + IR 开启，0x03)
     MAX30102_WriteReg(REG_MODE_CONFIG, 0x03);
 
     // 4. SpO2 参数：ADC量程 4096nA, 采样率 100Hz (0x01 << 2), 脉冲宽度 411us (18-bit 分辨率, 0x03)
-    // 0x27: 0010 0111 -> ADC=4096nA, SR=100Hz, PW=411us
+    //    0x27 = 0010 0111 -> ADC=4096nA, SR=100Hz, PW=411us
     MAX30102_WriteReg(REG_SPO2_CONFIG, 0x27);
 
     // 5. LED 电流驱动：Red 与 IR 设为 ~7.2mA (0x24)
@@ -211,7 +231,7 @@ uint8_t MAX30102_Init(void)
     MAX30102_WriteReg(REG_LED2_PA, 0x24);
     MAX30102_WriteReg(REG_PILOT_PA, 0x7F);
 
-    // 6. 清空 FIFO 读写指针
+    // 6. 清空 FIFO 读写指针与溢出计数
     MAX30102_WriteReg(REG_FIFO_WR_PTR, 0x00);
     MAX30102_WriteReg(REG_OVF_COUNTER, 0x00);
     MAX30102_WriteReg(REG_FIFO_RD_PTR, 0x00);
@@ -246,5 +266,63 @@ uint8_t MAX30102_ReadFIFO(uint32_t *red, uint32_t *ir)
     *red = ((uint32_t)raw[0] << 16 | (uint32_t)raw[1] << 8 | raw[2]) & 0x03FFFF;
     *ir  = ((uint32_t)raw[3] << 16 | (uint32_t)raw[4] << 8 | raw[5]) & 0x03FFFF;
 
+    return 0;
+}
+
+/*
+ * 检查硬件 FIFO 读写指针与溢出计数，仅读取真实新样本，支持偶发任务延迟时的积压排空。
+ * 不会把空 FIFO 读取误当成新样本。
+ */
+uint8_t MAX30102_ReadFIFOBurst(uint32_t *red_buf, uint32_t *ir_buf, uint8_t max_samples, uint8_t *samples_read)
+{
+    uint8_t wr_ptr = 0, rd_ptr = 0, ovf_cnt = 0;
+    uint8_t avail = 0, to_read = 0, count = 0;
+
+    if (samples_read != 0) {
+        *samples_read = 0;
+    }
+    if (red_buf == 0 || ir_buf == 0 || max_samples == 0) {
+        return 1;
+    }
+
+    if (MAX30102_ReadReg(REG_FIFO_WR_PTR, &wr_ptr) != 0 ||
+        MAX30102_ReadReg(REG_OVF_COUNTER, &ovf_cnt) != 0 ||
+        MAX30102_ReadReg(REG_FIFO_RD_PTR, &rd_ptr) != 0) {
+        s_max_stats.i2c_errors++;
+        return 1;
+    }
+
+    wr_ptr  &= 0x1FU;
+    rd_ptr  &= 0x1FU;
+    ovf_cnt &= 0x1FU;
+
+    if (ovf_cnt > 0U) {
+        s_max_stats.fifo_overflows += ovf_cnt;
+        /* 清除硬件溢出计数器避免下次重复累加 */
+        (void)MAX30102_WriteReg(REG_OVF_COUNTER, 0x00);
+        avail = 32U;
+    } else {
+        avail = (uint8_t)((wr_ptr - rd_ptr) & 0x1FU);
+    }
+
+    s_max_stats.last_fifo_avail = avail;
+
+    if (avail == 0U) {
+        s_max_stats.empty_polls++;
+        return 0;
+    }
+
+    to_read = (avail > max_samples) ? max_samples : avail;
+    for (count = 0; count < to_read; count++) {
+        if (MAX30102_ReadFIFO(&red_buf[count], &ir_buf[count]) != 0) {
+            s_max_stats.i2c_errors++;
+            break;
+        }
+        s_max_stats.valid_samples++;
+    }
+
+    if (samples_read != 0) {
+        *samples_read = count;
+    }
     return 0;
 }
