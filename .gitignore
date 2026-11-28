@@ -1,0 +1,29 @@
+# Keil MDK build artifacts & user IDE state
+Objects/
+Listings/
+DebugConfig/
+RTE/
+*.uvguix.*
+*.bak
+*.log
+*.axf
+*.hex
+*.bin
+*.map
+*.o
+*.d
+*.crf
+*.dep
+*.lst
+*.scvd
+*.lnp
+*.htm
+*.build_log.htm
+JLinkLog.txt
+keilkill.bat
+
+# VS Code & Python
+.vscode/
+__pycache__/
+*.pyc
+.DS_Store
